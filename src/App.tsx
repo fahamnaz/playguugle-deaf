@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import confetti from 'canvas-confetti';
 import { useMediaPipe } from './hooks/useMediaPipe';
-import { detectSign, getHandCenter } from './lib/signDetection';
+import { getHandCenter, getSignMatchState, type SignMatchState } from './lib/signDetection';
 import { signLevels, type SignType } from './data/signLevels';
 import { cn } from './lib/utils';
 
@@ -10,6 +10,32 @@ type GameState = 'MAP' | 'INVITATION' | 'SHADOW_GUIDE' | 'MAGIC_TRIGGER' | 'REVE
 
 const HEADING_FONT = '"Fredoka One", "Arial Rounded MT Bold", "Varela Round", "Comic Sans MS", sans-serif';
 const BODY_FONT = '"Nunito", "Quicksand", "Segoe UI Rounded", "Comic Sans MS", sans-serif';
+
+function getFeedbackCopy(feedbackState: SignMatchState, instruction: string) {
+  switch (feedbackState) {
+    case 'correct-sign':
+      return {
+        headline: 'HOLD IT!',
+        detail: 'Yes! Keep the sign steady until the bar fills.',
+        speech: 'Great job. Hold that sign.',
+        accentClass: 'text-green-400 animate-pulse',
+      };
+    case 'wrong-sign':
+      return {
+        headline: 'FIX YOUR SIGN',
+        detail: `That sign looks different. Please correct it and try: ${instruction}`,
+        speech: `That sign is not right. Please correct your sign. ${instruction}`,
+        accentClass: 'text-amber-300',
+      };
+    default:
+      return {
+        headline: 'SHOW YOUR HAND',
+        detail: `Place one hand in the camera and copy this sign: ${instruction}`,
+        speech: `Show your hand and copy this sign. ${instruction}`,
+        accentClass: 'text-white',
+      };
+  }
+}
 
 // --- DYNAMIC 2D SVG GUIDE HAND ---
 const GuideHand = ({ sign, glowIntensity = 0 }: { sign: SignType, glowIntensity?: number }) => {
@@ -44,8 +70,12 @@ export default function App() {
   const levelData = signLevels.find(l => l.id === currentLevel) || signLevels[0];
 
   const handCenter = useMemo(() => getHandCenter(results), [results]);
-  const isSignDetected = useMemo(() => detectSign(results, levelData.sign), [results, levelData.sign]);
+  const signFeedback = useMemo(() => getSignMatchState(results, levelData.sign), [results, levelData.sign]);
+  const isSignDetected = signFeedback === 'correct-sign';
+  const feedbackCopy = useMemo(() => getFeedbackCopy(signFeedback, levelData.instruction), [signFeedback, levelData.instruction]);
   const signHeldTime = signStartTime ? Date.now() - signStartTime : 0;
+  const lastSpokenFeedbackRef = useRef<string>('');
+  const lastSpeechAtRef = useRef(0);
 
   // State Machine Timers
   useEffect(() => {
@@ -77,6 +107,35 @@ export default function App() {
       setSignStartTime(null);
     }
   }, [gameState, signHeldTime]);
+
+  useEffect(() => {
+    if (gameState !== 'SHADOW_GUIDE' || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return;
+    }
+
+    const now = Date.now();
+    const speechKey = `${currentLevel}:${signFeedback}`;
+    if (lastSpokenFeedbackRef.current === speechKey && now - lastSpeechAtRef.current < 2500) {
+      return;
+    }
+
+    if (now - lastSpeechAtRef.current < 1400) {
+      return;
+    }
+
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(feedbackCopy.speech);
+    utterance.rate = 0.95;
+    utterance.pitch = 1.1;
+    utterance.volume = 1;
+    window.speechSynthesis.speak(utterance);
+    lastSpokenFeedbackRef.current = speechKey;
+    lastSpeechAtRef.current = now;
+
+    return () => {
+      window.speechSynthesis.cancel();
+    };
+  }, [currentLevel, feedbackCopy.speech, gameState, signFeedback]);
 
   useEffect(() => {
     if (gameState === 'MAGIC_TRIGGER') {
@@ -166,18 +225,27 @@ export default function App() {
               <MapOverlay currentLevel={currentLevel} onLevelSelect={handleLevelSelect} />
             </div>
           )}
-          {gameState === 'INVITATION' && <InvitationOverlay key="invitation" levelData={levelData} />}
+          {gameState === 'INVITATION' && (
+            <React.Fragment key="invitation">
+              <InvitationOverlay levelData={levelData} />
+            </React.Fragment>
+          )}
           {gameState === 'SHADOW_GUIDE' && (
             <ShadowGuideOverlay
               key="shadow"
               isSignDetected={isSignDetected}
+              feedbackCopy={feedbackCopy}
               progress={Math.min(signHeldTime / 1500, 1)}
               handCenter={handCenter}
               levelData={levelData}
             />
           )}
           {gameState === 'MAGIC_TRIGGER' && <MagicTriggerOverlay key="magic" handCenter={handCenter} levelData={levelData} />}
-          {gameState === 'REVEAL' && <RevealOverlay key="reveal" levelData={levelData} />}
+          {gameState === 'REVEAL' && (
+            <React.Fragment key="reveal">
+              <RevealOverlay levelData={levelData} />
+            </React.Fragment>
+          )}
           {gameState === 'DANCE_OFF' && <DanceOffOverlay key="dance" score={score} levelData={levelData} onComplete={handleReturnToMap} />}
         </AnimatePresence>
       </div>
@@ -282,7 +350,7 @@ function InvitationOverlay({ levelData }: { levelData: any }) {
   );
 }
 
-function ShadowGuideOverlay({ isSignDetected, progress, handCenter, levelData }: any) {
+function ShadowGuideOverlay({ isSignDetected, feedbackCopy, progress, handCenter, levelData }: any) {
   return (
     <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 pointer-events-none">
       
@@ -304,8 +372,11 @@ function ShadowGuideOverlay({ isSignDetected, progress, handCenter, levelData }:
 
       {/* Power Bar */}
       <div className="absolute bottom-16 left-10 w-96">
-        <p className={`text-3xl font-black mb-4 drop-shadow-md transition-colors ${isSignDetected ? 'text-green-400 animate-pulse' : 'text-white'}`} style={{ fontFamily: HEADING_FONT }}>
-          {isSignDetected ? "HOLD IT!" : "Mirror the sign!"}
+        <p className={`text-3xl font-black mb-2 drop-shadow-md transition-colors ${feedbackCopy.accentClass}`} style={{ fontFamily: HEADING_FONT }}>
+          {feedbackCopy.headline}
+        </p>
+        <p className="mb-4 max-w-md text-lg font-bold text-white/95 drop-shadow-md" style={{ fontFamily: BODY_FONT }}>
+          {feedbackCopy.detail}
         </p>
         <div className="h-16 w-full rounded-full border-[6px] border-white bg-black/60 overflow-hidden relative shadow-[0_0_30px_rgba(0,0,0,0.8)]">
            <motion.div 
